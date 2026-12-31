@@ -39,7 +39,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply Texora launcher icons & Arabic app name
+      - name: Apply Texora launcher icons, permissions & Arabic app name
         run: |
           mkdir -p resources
           cp public/texora-logo.png resources/icon.png
@@ -48,6 +48,263 @@ jobs:
           sed -i 's/android:label="[^"]*"/android:label="تكسورا"/' android/app/src/main/AndroidManifest.xml || true
           sed -i 's/<string name="app_name">[^<]*<\/string>/<string name="app_name">تكسورا<\/string>/' android/app/src/main/res/values/strings.xml || true
           sed -i 's/<string name="title_activity_main">[^<]*<\/string>/<string name="title_activity_main">تكسورا<\/string>/' android/app/src/main/res/values/strings.xml || true
+
+          # Ensure real Android notification & background permissions are declared
+          python3 - <<'PYEOF'
+          manifest_path = 'android/app/src/main/AndroidManifest.xml'
+          with open(manifest_path, 'r', encoding='utf-8') as f:
+              txt = f.read()
+          perms = [
+              'android.permission.POST_NOTIFICATIONS',
+              'android.permission.VIBRATE',
+              'android.permission.RECEIVE_BOOT_COMPLETED',
+              'android.permission.WAKE_LOCK',
+          ]
+          inject = ''
+          for p in perms:
+              if p not in txt:
+                  inject += f'    <uses-permission android:name="{p}" />\n'
+          if inject:
+              txt = txt.replace('<application', inject + '    <application', 1)
+          with open(manifest_path, 'w', encoding='utf-8') as f:
+              f.write(txt)
+          PYEOF
+
+      - name: Inject native Android background notification worker (WorkManager)
+        run: |
+          # Add WorkManager dependency to app/build.gradle
+          python3 - <<'PYEOF'
+          gradle_path = 'android/app/build.gradle'
+          with open(gradle_path, 'r', encoding='utf-8') as f:
+              g = f.read()
+          if 'androidx.work:work-runtime' not in g:
+              g = g.replace(
+                  'dependencies {',
+                  'dependencies {\n    implementation "androidx.work:work-runtime:2.9.0"',
+                  1
+              )
+          with open(gradle_path, 'w', encoding='utf-8') as f:
+              f.write(g)
+          PYEOF
+
+          PKG_DIR="android/app/src/main/java/com/texora/creators"
+          mkdir -p "$PKG_DIR"
+
+          cat <<'JAVAEOF' > "$PKG_DIR/CreatorAlertWorker.java"
+          package com.texora.creators;
+
+          import android.Manifest;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import androidx.annotation.NonNull;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.app.NotificationManagerCompat;
+          import androidx.work.Worker;
+          import androidx.work.WorkerParameters;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          public class CreatorAlertWorker extends Worker {
+              private static final String CHANNEL_ID = "texora_creator_alerts";
+              private static final String SUPABASE_RPC_URL = "https://yuxdhhzjbuccypwcvtyd.supabase.co/rest/v1/rpc/login_creator_by_token";
+              private static final String SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inl1eGRoaHpqYnVjY3lwd2N2dHlkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQyMzEzNzQsImV4cCI6MjEwOTgwNzM3NH0.2PJ6t6bzB0-eOwru7RHwv6gan7ghiYcfY3SdEjNRrqw";
+              private static final String TOKEN_KEY = "texora_creator_app_token_v1";
+              private static final String SNAP_PREFS = "texora_creator_snapshot";
+
+              public CreatorAlertWorker(@NonNull Context context, @NonNull WorkerParameters params) {
+                  super(context, params);
+              }
+
+              @NonNull
+              @Override
+              public Result doWork() {
+                  try {
+                      Context ctx = getApplicationContext();
+                      SharedPreferences capPrefs = ctx.getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE);
+                      String token = capPrefs.getString(TOKEN_KEY, null);
+                      if (token == null || token.trim().length() < 12) {
+                          return Result.success();
+                      }
+
+                      URL url = new URL(SUPABASE_RPC_URL);
+                      HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                      conn.setRequestMethod("POST");
+                      conn.setConnectTimeout(10000);
+                      conn.setReadTimeout(10000);
+                      conn.setRequestProperty("apikey", SUPABASE_ANON_KEY);
+                      conn.setRequestProperty("Authorization", "Bearer " + SUPABASE_ANON_KEY);
+                      conn.setRequestProperty("Content-Type", "application/json");
+                      conn.setDoOutput(true);
+
+                      JSONObject body = new JSONObject();
+                      body.put("p_token", token.trim());
+                      try (OutputStream os = conn.getOutputStream()) {
+                          os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                      }
+
+                      if (conn.getResponseCode() != 200) {
+                          return Result.retry();
+                      }
+
+                      StringBuilder sb = new StringBuilder();
+                      try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line);
+                      }
+
+                      JSONObject json = new JSONObject(sb.toString());
+                      if (!json.optBoolean("ok", false)) return Result.success();
+                      JSONObject creator = json.optJSONObject("creator");
+                      if (creator == null) return Result.success();
+
+                      double avail = creator.optDouble("available_balance", 0);
+                      double frozen = creator.optDouble("frozen_balance", 0);
+                      int orders = creator.optInt("orders_count", 0);
+                      int visitors = creator.optInt("visitors_count", 0);
+                      JSONArray wds = json.optJSONArray("withdrawals");
+
+                      SharedPreferences snap = ctx.getSharedPreferences(SNAP_PREFS, Context.MODE_PRIVATE);
+                      boolean hasSnap = snap.getBoolean("init", false);
+                      double prevAvail = Double.longBitsToDouble(snap.getLong("avail", Double.doubleToRawLongBits(avail)));
+                      double prevFrozen = Double.longBitsToDouble(snap.getLong("frozen", Double.doubleToRawLongBits(frozen)));
+                      int prevOrders = snap.getInt("orders", orders);
+                      int prevVisitors = snap.getInt("visitors", visitors);
+
+                      if (hasSnap) {
+                          boolean notified = false;
+                          if (wds != null) {
+                              for (int i = 0; i < wds.length(); i++) {
+                                  JSONObject w = wds.getJSONObject(i);
+                                  String code = w.optString("request_code", "");
+                                  String st = w.optString("status", "");
+                                  String oldSt = snap.getString("wd_" + code, "");
+                                  if (!oldSt.isEmpty() && !oldSt.equals(st)) {
+                                      if ("paid".equals(st)) {
+                                          notifyUser(ctx, "تم تحويل أرباحك بنجاح", "تم تأكيد تحويل طلب السحب " + code + " بمبلغ " + w.optDouble("amount", 0) + " ج.م.");
+                                          notified = true;
+                                      } else if ("rejected".equals(st)) {
+                                          notifyUser(ctx, "تم رفض طلب السحب واسترداد المبلغ", "رجع مبلغ طلب " + code + " لرصيدك المتاح.");
+                                          notified = true;
+                                      }
+                                  }
+                              }
+                          }
+                          if (!notified) {
+                              if (avail > prevAvail && frozen < prevFrozen) {
+                                  notifyUser(ctx, "تم تحرير رصيدك المجمد", "نزل لك " + (avail - prevAvail) + " ج.م في الرصيد المتاح للسحب!");
+                              } else if (avail > prevAvail) {
+                                  notifyUser(ctx, "إضافة رصيد متاح جديد", "زاد رصيدك المتاح بمبلغ " + (avail - prevAvail) + " ج.م.");
+                              } else if (frozen > prevFrozen) {
+                                  notifyUser(ctx, "ربح جديد في الرصيد المجمد", "تمت إضافة " + (frozen - prevFrozen) + " ج.م إلى الرصيد المجمد.");
+                              } else if (orders > prevOrders) {
+                                  notifyUser(ctx, "طلب جديد من الكود الخاص بك", "وصل عدد الطلبات إلى " + orders + " طلب!");
+                              } else if (visitors > prevVisitors) {
+                                  notifyUser(ctx, "زيارة جديدة عبر كودك", "وصل إجمالي الزيارات إلى " + visitors + ".");
+                              }
+                          }
+                      }
+
+                      SharedPreferences.Editor ed = snap.edit();
+                      ed.putBoolean("init", true);
+                      ed.putLong("avail", Double.doubleToRawLongBits(avail));
+                      ed.putLong("frozen", Double.doubleToRawLongBits(frozen));
+                      ed.putInt("orders", orders);
+                      ed.putInt("visitors", visitors);
+                      if (wds != null) {
+                          for (int i = 0; i < wds.length(); i++) {
+                              JSONObject w = wds.getJSONObject(i);
+                              ed.putString("wd_" + w.optString("request_code", ""), w.optString("status", ""));
+                          }
+                      }
+                      ed.apply();
+                      return Result.success();
+                  } catch (Exception e) {
+                      return Result.retry();
+                  }
+              }
+
+              static void ensureChannel(Context ctx) {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                          NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "إشعارات أرباح تكسورا", NotificationManager.IMPORTANCE_HIGH);
+                          ch.setDescription("تنبيهات الأرباح المجمدة والمتاحة وطلبات السحب والزيارات الجديدة");
+                          ch.enableVibration(true);
+                          nm.createNotificationChannel(ch);
+                      }
+                  }
+              }
+
+              private void notifyUser(Context ctx, String title, String body) {
+                  ensureChannel(ctx);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      if (ActivityCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                          return;
+                      }
+                  }
+                  Intent intent = new Intent(ctx, MainActivity.class);
+                  intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent pi = PendingIntent.getActivity(ctx, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+                  NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
+                          .setSmallIcon(ctx.getApplicationInfo().icon)
+                          .setContentTitle(title)
+                          .setContentText(body)
+                          .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                          .setPriority(NotificationCompat.PRIORITY_HIGH)
+                          .setAutoCancel(true)
+                          .setContentIntent(pi);
+
+                  NotificationManagerCompat.from(ctx).notify((int) (System.currentTimeMillis() % 2000000000), builder.build());
+              }
+          }
+          JAVAEOF
+
+          cat <<'JAVAEOF' > "$PKG_DIR/MainActivity.java"
+          package com.texora.creators;
+
+          import android.os.Bundle;
+          import androidx.work.Constraints;
+          import androidx.work.ExistingPeriodicWorkPolicy;
+          import androidx.work.NetworkType;
+          import androidx.work.PeriodicWorkRequest;
+          import androidx.work.WorkManager;
+          import com.getcapacitor.BridgeActivity;
+          import java.util.concurrent.TimeUnit;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  CreatorAlertWorker.ensureChannel(this);
+                  Constraints constraints = new Constraints.Builder()
+                          .setRequiredNetworkType(NetworkType.CONNECTED)
+                          .build();
+                  PeriodicWorkRequest req = new PeriodicWorkRequest.Builder(
+                          CreatorAlertWorker.class, 15, TimeUnit.MINUTES)
+                          .setConstraints(constraints)
+                          .build();
+                  WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                          "texora_creator_alerts_worker",
+                          ExistingPeriodicWorkPolicy.KEEP,
+                          req
+                  );
+              }
+          }
+          JAVAEOF
 
       - name: Build Debug APK
         working-directory: android
