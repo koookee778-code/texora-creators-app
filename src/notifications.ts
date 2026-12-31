@@ -139,6 +139,8 @@ export async function sendSystemNotification(params: {
             title: params.title,
             body: params.body,
             channelId: NOTIFICATION_CHANNEL_ID,
+            smallIcon: 'ic_stat_texora',
+            largeIcon: 'ic_texora_large',
             schedule: { at: new Date(Date.now() + 150) },
           },
         ],
