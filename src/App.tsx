@@ -33,8 +33,15 @@ import {
   loginCreatorByToken,
   requestCreatorWithdrawal,
 } from './supabase';
+import {
+  checkNotificationPermissionStatus,
+  clearTokenFromNativePrefs,
+  loadTokenFromNativePrefs,
+  requestRealNotificationPermission,
+  saveTokenToNativePrefs,
+  sendSystemNotification,
+} from './notifications';
 
-const TOKEN_STORAGE_KEY = 'texora_creator_app_token_v1';
 const AUTO_POLL_MS = 5000;
 
 interface ToastAlert {
@@ -124,8 +131,9 @@ export default function App() {
   const [withdrawals, setWithdrawals] = useState<CreatorWithdrawal[]>([]);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Realtime toast notification queue
+  // Realtime toast notification queue + native Android permission state
   const [toast, setToast] = useState<ToastAlert | null>(null);
+  const [notifPermission, setNotifPermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
   const toastTimerRef = useRef<number | null>(null);
   const prevCreatorRef = useRef<CreatorProfile | null>(null);
   const prevWithdrawalsRef = useRef<CreatorWithdrawal[]>([]);
@@ -142,6 +150,8 @@ export default function App() {
   const pushToast = useCallback((alert: Omit<ToastAlert, 'id'>) => {
     const id = `${Date.now()}_${Math.random()}`;
     setToast({ id, ...alert });
+    // Mirror every alert to a REAL Android system notification (status bar + sound + vibration)
+    void sendSystemNotification({ title: alert.title, body: alert.body });
     try {
       if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
         navigator.vibrate(120);
@@ -250,7 +260,7 @@ export default function App() {
       setCommissions(nextComms);
       setWithdrawals(nextWds);
       setToken(clean);
-      localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      void saveTokenToNativePrefs(clean);
 
       if (!opts?.silent) {
         setStage(opts?.showWelcome ? 'welcome' : 'main');
@@ -260,11 +270,17 @@ export default function App() {
     [detectChangesAndNotify]
   );
 
-  // Boot sequence: Splash screen -> check saved token
+  // Boot sequence: Splash screen -> check saved token + check native notification permission
   useEffect(() => {
     let cancelled = false;
     const boot = async () => {
-      const savedToken = cleanTokenInput(localStorage.getItem(TOKEN_STORAGE_KEY) || '');
+      const [savedRaw, perm] = await Promise.all([
+        loadTokenFromNativePrefs(),
+        checkNotificationPermissionStatus(),
+      ]);
+      if (!cancelled) setNotifPermission(perm);
+
+      const savedToken = cleanTokenInput(savedRaw);
       const minSplash = new Promise((r) => setTimeout(r, 1650));
 
       if (savedToken) {
@@ -274,7 +290,7 @@ export default function App() {
         ]);
         if (cancelled) return;
         if (!res.ok) {
-          localStorage.removeItem(TOKEN_STORAGE_KEY);
+          await clearTokenFromNativePrefs();
           setAuthError(res.message || 'انتهت صلاحية التوكن، أدخل التوكن مرة أخرى.');
           setStage('auth');
         }
@@ -309,6 +325,17 @@ export default function App() {
     };
   }, [stage, token, loadAccount]);
 
+  const handleEnableNotifications = async () => {
+    const result = await requestRealNotificationPermission();
+    setNotifPermission(result);
+    if (result === 'granted') {
+      void sendSystemNotification({
+        title: 'تم تفعيل إشعارات تكسورا',
+        body: 'هيوصلك إشعار فوري عند أي ربح مجمد أو متاح أو طلب سحب جديد.',
+      });
+    }
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -322,6 +349,16 @@ export default function App() {
     setLoading(false);
     if (!res.ok) {
       setAuthError(res.message || 'التوكن غير صحيح. تواصل مع الوكيل سارة.');
+      return;
+    }
+    // Ask for REAL Android POST_NOTIFICATIONS permission right during registration/login
+    const perm = await requestRealNotificationPermission();
+    setNotifPermission(perm);
+    if (perm === 'granted') {
+      void sendSystemNotification({
+        title: 'أهلاً بك في تكسورا',
+        body: 'الإشعارات الفورية مفعّلة! هيوصلك تنبيه عند أي تغيير في رصيدك أو طلبات السحب.',
+      });
     }
   };
 
@@ -333,7 +370,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    void clearTokenFromNativePrefs();
     prevCreatorRef.current = null;
     prevWithdrawalsRef.current = [];
     setToken('');
@@ -592,9 +629,42 @@ export default function App() {
             </div>
           </div>
 
+          <div className="mt-4 bg-[#0C1118] border border-white/10 rounded-2xl p-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-right">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  notifPermission === 'granted'
+                    ? 'bg-emerald-500/15 text-emerald-400'
+                    : 'bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                <Bell className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="text-xs font-bold text-white">
+                  {notifPermission === 'granted' ? 'الإشعارات الحقيقية مفعّلة' : 'السماح بإرسال الإشعارات'}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {notifPermission === 'granted'
+                    ? 'ستصلك تنبيهات الأرباح والسحب حتى في الخلفية'
+                    : 'فعّلها لتصلك إشعارات الأرباح والسحب فوراً'}
+                </div>
+              </div>
+            </div>
+            {notifPermission !== 'granted' && (
+              <button
+                type="button"
+                onClick={handleEnableNotifications}
+                className="shrink-0 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#05070A] font-extrabold text-[11px] transition"
+              >
+                تفعيل
+              </button>
+            )}
+          </div>
+
           <button
             onClick={() => setStage('main')}
-            className="mt-6 w-full bg-gradient-to-l from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-[#04120d] font-extrabold rounded-2xl py-3.5 text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20"
+            className="mt-5 w-full bg-gradient-to-l from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-[#04120d] font-extrabold rounded-2xl py-3.5 text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20"
           >
             <span>الدخول إلى الرئيسية والمحفظة</span>
             <ArrowUpRight className="w-4 h-4" />
