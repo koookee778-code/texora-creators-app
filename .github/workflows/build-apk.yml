@@ -63,30 +63,26 @@ jobs:
           large = src.resize((192, 192), Image.Resampling.LANCZOS)
           large.save(os.path.join(drawable_dir, 'ic_texora_large.png'))
 
-          # White silhouette small icon (96x96) required by Android status bar
-          small = src.resize((96, 96), Image.Resampling.LANCZOS)
+          # Crop inner 74% to remove the white rounded outer border, keeping only the Texora wave mark
+          sw, sh = src.size
+          pad_x = int(sw * 0.13)
+          pad_y = int(sh * 0.13)
+          cropped = src.crop((pad_x, pad_y, sw - pad_x, sh - pad_y))
+          small = cropped.resize((96, 96), Image.Resampling.LANCZOS)
           px = small.load()
           w, h = small.size
-          # Check if image has transparent background; if mostly opaque, use luminance mask
-          transparent_count = sum(1 for y in range(h) for x in range(w) if px[x, y][3] < 200)
-          use_alpha = transparent_count > (w * h * 0.1)
           for y in range(h):
               for x in range(w):
                   r, g, b, a = px[x, y]
-                  if use_alpha:
-                      if a > 40:
-                          px[x, y] = (255, 255, 255, a)
-                      else:
-                          px[x, y] = (255, 255, 255, 0)
+                  lum = int(0.299 * r + 0.587 * g + 0.114 * b)
+                  # Keep ONLY the bright silver/white wave logo on a 100% transparent background
+                  if a > 40 and lum > 70:
+                      alpha = min(255, int((lum - 50) * 1.6))
+                      px[x, y] = (255, 255, 255, alpha)
                   else:
-                      lum = int(0.299 * r + 0.587 * g + 0.114 * b)
-                      # Bright foreground logo on dark background -> opaque white
-                      if lum > 55:
-                          px[x, y] = (255, 255, 255, min(255, int(lum * 1.4)))
-                      else:
-                          px[x, y] = (255, 255, 255, 0)
+                      px[x, y] = (255, 255, 255, 0)
           small.save(os.path.join(drawable_dir, 'ic_stat_texora.png'))
-          print('Generated ic_texora_large.png and ic_stat_texora.png successfully.')
+          print('Generated crisp transparent ic_stat_texora.png and ic_texora_large.png.')
           PYEOF
 
           # Ensure Android manifest declares Foreground Service, Boot Receiver, Battery Exemption & Notifications
