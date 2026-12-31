@@ -111,28 +111,27 @@ jobs:
           if inject:
               txt = txt.replace('<application', inject + '    <application', 1)
 
-          service_block = '''
-        <meta-data
-            android:name="com.google.firebase.messaging.default_notification_icon"
-            android:resource="@drawable/ic_stat_texora" />
-
-        <service
-            android:name=".CreatorAlertForegroundService"
-            android:enabled="true"
-            android:exported="false"
-            android:foregroundServiceType="dataSync"
-            android:stopWithTask="false" />
-
-        <receiver
-            android:name=".BootReceiver"
-            android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
-    </application>'''
+          service_block = (
+              '\n        <meta-data\n'
+              '            android:name="com.google.firebase.messaging.default_notification_icon"\n'
+              '            android:resource="@drawable/ic_stat_texora" />\n'
+              '        <service\n'
+              '            android:name=".CreatorAlertForegroundService"\n'
+              '            android:enabled="true"\n'
+              '            android:exported="false"\n'
+              '            android:foregroundServiceType="dataSync"\n'
+              '            android:stopWithTask="false" />\n'
+              '        <receiver\n'
+              '            android:name=".BootReceiver"\n'
+              '            android:enabled="true"\n'
+              '            android:exported="true">\n'
+              '            <intent-filter>\n'
+              '                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+              '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n'
+              '            </intent-filter>\n'
+              '        </receiver>\n'
+              '    </application>'
+          )
 
           if 'CreatorAlertForegroundService' not in txt:
               txt = txt.replace('</application>', service_block, 1)
