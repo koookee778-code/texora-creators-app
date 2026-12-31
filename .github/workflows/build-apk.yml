@@ -1,0 +1,61 @@
+name: Build Texora Creators APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Initialize & sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply Texora launcher icons & network permissions
+        run: |
+          mkdir -p resources
+          cp public/texora-logo.png resources/icon.png
+          cp public/texora-logo.png resources/splash.png
+          npx @capacitor/assets generate --android --iconBackgroundColor "#05070A" --splashBackgroundColor "#05070A" || true
+          sed -i 's/android:label="[^"]*"/android:label="تكسورا"/' android/app/src/main/AndroidManifest.xml || true
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Texora-Creators-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
