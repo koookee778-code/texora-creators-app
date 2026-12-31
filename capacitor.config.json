@@ -1,0 +1,14 @@
+{
+  "appId": "com.texora.creators",
+  "appName": "تكسورا - صناع المحتوى",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "StatusBar": {
+      "backgroundColor": "#05070A",
+      "style": "DARK"
+    }
+  }
+}
