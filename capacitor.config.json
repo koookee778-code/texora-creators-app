@@ -9,6 +9,10 @@
     "StatusBar": {
       "backgroundColor": "#05070A",
       "style": "DARK"
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_texora",
+      "iconColor": "#10B981"
     }
   }
 }
