@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
+  Bell,
   Check,
   CheckCircle2,
   Clock,
@@ -19,8 +21,8 @@ import {
   UserCheck,
   Users,
   Wallet,
+  X,
   XCircle,
-  AlertTriangle,
 } from 'lucide-react';
 import {
   CreatorCommission,
@@ -33,6 +35,14 @@ import {
 } from './supabase';
 
 const TOKEN_STORAGE_KEY = 'texora_creator_app_token_v1';
+const AUTO_POLL_MS = 5000;
+
+interface ToastAlert {
+  id: string;
+  title: string;
+  body: string;
+  tone: 'success' | 'warning' | 'info' | 'error';
+}
 
 const WITHDRAWAL_METHODS: Array<{
   id: WithdrawalMethod;
@@ -95,6 +105,10 @@ function formatDate(iso: string): string {
   }
 }
 
+function cleanTokenInput(raw: string): string {
+  return raw.replace(/[`'"\u200B-\u200F\uFEFF\s]+/g, '').trim();
+}
+
 export default function App() {
   const [stage, setStage] = useState<'splash' | 'auth' | 'welcome' | 'main'>('splash');
   const [activeTab, setActiveTab] = useState<'home' | 'wallet'>('home');
@@ -110,7 +124,14 @@ export default function App() {
   const [withdrawals, setWithdrawals] = useState<CreatorWithdrawal[]>([]);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Wallet form state
+  // Realtime toast notification queue
+  const [toast, setToast] = useState<ToastAlert | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const prevCreatorRef = useRef<CreatorProfile | null>(null);
+  const prevWithdrawalsRef = useRef<CreatorWithdrawal[]>([]);
+
+  // Withdraw modal state
+  const [withdrawModalOpen, setWithdrawModalOpen] = useState(false);
   const [method, setMethod] = useState<WithdrawalMethod>('vodafone_cash');
   const [payoutNumber, setPayoutNumber] = useState('');
   const [amountInput, setAmountInput] = useState('');
@@ -118,33 +139,139 @@ export default function App() {
   const [withdrawSuccess, setWithdrawSuccess] = useState<string | null>(null);
   const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
 
-  const loadAccount = useCallback(async (rawToken: string, showWelcome = false) => {
-    const res = await loginCreatorByToken(rawToken);
-    if (!res.ok || !res.creator) {
-      return res;
+  const pushToast = useCallback((alert: Omit<ToastAlert, 'id'>) => {
+    const id = `${Date.now()}_${Math.random()}`;
+    setToast({ id, ...alert });
+    try {
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate(120);
+      }
+    } catch {
+      // Ignore if vibration unsupported
     }
-    setCreator(res.creator);
-    setCommissions(res.commissions || []);
-    setWithdrawals(res.withdrawals || []);
-    setToken(rawToken.trim());
-    localStorage.setItem(TOKEN_STORAGE_KEY, rawToken.trim());
-    if (showWelcome) {
-      setStage('welcome');
-    } else {
-      setStage('main');
-    }
-    return res;
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((curr) => (curr?.id === id ? null : curr));
+    }, 5500);
   }, []);
 
-  // Boot sequence: Splash screen with Texora logo -> check saved token
+  const detectChangesAndNotify = useCallback(
+    (nextCreator: CreatorProfile, nextWithdrawals: CreatorWithdrawal[]) => {
+      const prev = prevCreatorRef.current;
+      const prevWds = prevWithdrawalsRef.current;
+
+      if (prev) {
+        const availDiff = Number(nextCreator.available_balance) - Number(prev.available_balance);
+        const frozenDiff = Number(nextCreator.frozen_balance) - Number(prev.frozen_balance);
+        const ordersDiff = Number(nextCreator.orders_count) - Number(prev.orders_count);
+        const visitorsDiff = Number(nextCreator.visitors_count) - Number(prev.visitors_count);
+
+        // Withdrawal status changes take highest priority
+        for (const w of nextWithdrawals) {
+          const old = prevWds.find((x) => x.id === w.id);
+          if (old && old.status !== w.status) {
+            if (w.status === 'paid') {
+              pushToast({
+                tone: 'success',
+                title: 'تم تحويل أرباحك بنجاح',
+                body: `تم تأكيد تحويل ${formatEgp(w.amount)} ج.م عبر ${METHOD_LABEL[w.method]} (طلب ${w.request_code}).`,
+              });
+              return;
+            }
+            if (w.status === 'rejected') {
+              pushToast({
+                tone: 'error',
+                title: 'تم رفض طلب السحب واسترداد المبلغ',
+                body: `رجع مبلغ ${formatEgp(w.amount)} ج.م لرصيدك المتاح (طلب ${w.request_code}).`,
+              });
+              return;
+            }
+          }
+        }
+
+        if (availDiff > 0 && frozenDiff < 0) {
+          pushToast({
+            tone: 'success',
+            title: 'تم تحرير رصيدك المجمد',
+            body: `نزل لك ${formatEgp(availDiff)} ج.م في الرصيد المتاح للسحب الآن!`,
+          });
+        } else if (availDiff > 0) {
+          pushToast({
+            tone: 'success',
+            title: 'إضافة رصيد متاح جديد',
+            body: `زاد رصيدك المتاح للسحب بمبلغ ${formatEgp(availDiff)} ج.م.`,
+          });
+        } else if (frozenDiff > 0) {
+          pushToast({
+            tone: 'warning',
+            title: 'ربح جديد في الرصيد المجمد',
+            body: `تمت إضافة ${formatEgp(frozenDiff)} ج.م إلى الرصيد المجمد لحين تسليم المشروع.`,
+          });
+        } else if (ordersDiff > 0) {
+          pushToast({
+            tone: 'info',
+            title: 'طلب جديد من الكود الخاص بك',
+            body: `وصل عدد الطلبات إلى ${nextCreator.orders_count} طلب!`,
+          });
+        } else if (visitorsDiff > 0) {
+          pushToast({
+            tone: 'info',
+            title: 'زيارة جديدة عبر كودك',
+            body: `وصل إجمالي الزيارات من الكود إلى ${nextCreator.visitors_count}.`,
+          });
+        }
+      }
+
+      prevCreatorRef.current = nextCreator;
+      prevWithdrawalsRef.current = nextWithdrawals;
+    },
+    [pushToast]
+  );
+
+  const loadAccount = useCallback(
+    async (rawToken: string, opts?: { showWelcome?: boolean; silent?: boolean }) => {
+      const clean = cleanTokenInput(rawToken);
+      const res = await loginCreatorByToken(clean);
+      if (!res.ok || !res.creator) {
+        return res;
+      }
+
+      const nextComms = res.commissions || [];
+      const nextWds = res.withdrawals || [];
+
+      if (opts?.silent) {
+        detectChangesAndNotify(res.creator, nextWds);
+      } else {
+        prevCreatorRef.current = res.creator;
+        prevWithdrawalsRef.current = nextWds;
+      }
+
+      setCreator(res.creator);
+      setCommissions(nextComms);
+      setWithdrawals(nextWds);
+      setToken(clean);
+      localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+
+      if (!opts?.silent) {
+        setStage(opts?.showWelcome ? 'welcome' : 'main');
+      }
+      return res;
+    },
+    [detectChangesAndNotify]
+  );
+
+  // Boot sequence: Splash screen -> check saved token
   useEffect(() => {
     let cancelled = false;
     const boot = async () => {
-      const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-      const minSplash = new Promise((r) => setTimeout(r, 1750));
+      const savedToken = cleanTokenInput(localStorage.getItem(TOKEN_STORAGE_KEY) || '');
+      const minSplash = new Promise((r) => setTimeout(r, 1650));
 
       if (savedToken) {
-        const [res] = await Promise.all([loadAccount(savedToken, true), minSplash]);
+        const [res] = await Promise.all([
+          loadAccount(savedToken, { showWelcome: true }),
+          minSplash,
+        ]);
         if (cancelled) return;
         if (!res.ok) {
           localStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -162,16 +289,36 @@ export default function App() {
     };
   }, [loadAccount]);
 
+  // Live automatic polling every 5 seconds while inside the main app (instant updates + notifications)
+  useEffect(() => {
+    if (stage !== 'main' || !token) return;
+    const interval = window.setInterval(() => {
+      loadAccount(token, { silent: true });
+    }, AUTO_POLL_MS);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadAccount(token, { silent: true });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [stage, token, loadAccount]);
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    const cleaned = tokenInput.trim();
+    const cleaned = cleanTokenInput(tokenInput);
     if (!cleaned || cleaned.length < 12) {
-      setAuthError('من فضلك أدخل توكن التطبيق الصحيح (يبدأ بـ tx_cr_live_).');
+      setAuthError('من فضلك أدخل توكن التطبيق الصحيح (يبدأ بـ tx_cr_).');
       return;
     }
     setLoading(true);
-    const res = await loadAccount(cleaned, true);
+    const res = await loadAccount(cleaned, { showWelcome: true });
     setLoading(false);
     if (!res.ok) {
       setAuthError(res.message || 'التوكن غير صحيح. تواصل مع الوكيل سارة.');
@@ -181,12 +328,14 @@ export default function App() {
   const handleRefresh = async () => {
     if (!token || refreshing) return;
     setRefreshing(true);
-    await loadAccount(token, false);
+    await loadAccount(token, { silent: true });
     setRefreshing(false);
   };
 
   const handleLogout = () => {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    prevCreatorRef.current = null;
+    prevWithdrawalsRef.current = [];
     setToken('');
     setTokenInput('');
     setCreator(null);
@@ -195,6 +344,7 @@ export default function App() {
     setAuthError(null);
     setWithdrawError(null);
     setWithdrawSuccess(null);
+    setWithdrawModalOpen(false);
     setStage('auth');
   };
 
@@ -207,6 +357,12 @@ export default function App() {
     } catch {
       setCopiedCode(false);
     }
+  };
+
+  const openWithdrawModal = () => {
+    setWithdrawError(null);
+    setWithdrawSuccess(null);
+    setWithdrawModalOpen(true);
   };
 
   const handleWithdrawSubmit = async (e: React.FormEvent) => {
@@ -260,10 +416,13 @@ export default function App() {
 
     setAmountInput('');
     setPayoutNumber('');
-    setWithdrawSuccess(
-      `تم إرسال طلب السحب (${res.withdrawal?.request_code || ''}) بنجاح لإدارة تكسورا على الواتساب! ✅`
-    );
-    await loadAccount(token, false);
+    setWithdrawModalOpen(false);
+    pushToast({
+      tone: 'success',
+      title: 'تم إرسال طلب السحب للإدارة',
+      body: `طلب ${res.withdrawal?.request_code || ''} بمبلغ ${formatEgp(amount)} ج.م وصل للمدير على واتساب.`,
+    });
+    await loadAccount(token, { silent: true });
   };
 
   const sarahWhatsAppLink = `https://wa.me/${SARAH_WHATSAPP_NUMBER}?text=${encodeURIComponent(
@@ -278,21 +437,14 @@ export default function App() {
       <div className="min-h-screen bg-[#05070A] flex flex-col items-center justify-center relative overflow-hidden px-6">
         <div className="absolute -top-24 -right-24 w-72 h-72 rounded-full bg-emerald-500/15 blur-3xl pointer-events-none" />
         <div className="absolute -bottom-24 -left-24 w-72 h-72 rounded-full bg-cyan-500/10 blur-3xl pointer-events-none" />
-
         <div className="relative z-10 flex flex-col items-center text-center animate-fade-in-up">
           <div className="w-28 h-28 rounded-3xl bg-[#0C1118] border border-emerald-400/25 shadow-[0_0_50px_rgba(16,185,129,0.22)] flex items-center justify-center p-4 animate-float-slow">
-            <img
-              src="./texora-logo.png"
-              alt="Texora Logo"
-              className="w-full h-full object-contain rounded-2xl"
-            />
+            <img src="./texora-logo.png" alt="Texora Logo" className="w-full h-full object-contain rounded-2xl" />
           </div>
           <h1 className="mt-6 text-3xl font-extrabold tracking-tight bg-gradient-to-l from-white via-emerald-100 to-emerald-400 bg-clip-text text-transparent">
             تكسورا
           </h1>
-          <p className="mt-1.5 text-sm text-slate-400 font-medium">
-            بوابة صناع المحتوى والأرباح
-          </p>
+          <p className="mt-1.5 text-sm text-slate-400 font-medium">بوابة صناع المحتوى والأرباح</p>
           <div className="mt-8 flex items-center gap-2 text-xs text-emerald-400/90">
             <Loader2 className="w-4 h-4 animate-spin" />
             <span>جاري تجهيز حسابك...</span>
@@ -303,7 +455,7 @@ export default function App() {
   }
 
   // =========================================================================
-  // 2) TOKEN AUTH SCREEN (طلب التوكن من الوكيل سارة)
+  // 2) TOKEN AUTH SCREEN
   // =========================================================================
   if (stage === 'auth') {
     return (
@@ -312,11 +464,7 @@ export default function App() {
         <div className="relative z-10 max-w-md w-full mx-auto animate-fade-in-up">
           <div className="flex flex-col items-center text-center mb-7">
             <div className="w-20 h-20 rounded-2xl bg-[#0C1118] border border-emerald-400/25 shadow-[0_0_36px_rgba(16,185,129,0.18)] p-3 flex items-center justify-center">
-              <img
-                src="./texora-logo.png"
-                alt="Texora"
-                className="w-full h-full object-contain rounded-xl"
-              />
+              <img src="./texora-logo.png" alt="Texora" className="w-full h-full object-contain rounded-xl" />
             </div>
             <h1 className="mt-4 text-2xl font-extrabold text-white">تفعيل حساب صانع المحتوى</h1>
             <p className="mt-2 text-sm text-slate-400 leading-relaxed">
@@ -393,7 +541,7 @@ export default function App() {
   }
 
   // =========================================================================
-  // 3) WELCOME SCREEN (شاشة الترحيب باسم العميل وبياناته المسجلة)
+  // 3) WELCOME SCREEN
   // =========================================================================
   if (stage === 'welcome' && creator) {
     return (
@@ -412,9 +560,7 @@ export default function App() {
           <h1 className="mt-3 text-2xl font-extrabold text-white">
             أهلاً بك يا <span className="text-emerald-400">{creator.full_name}</span>
           </h1>
-          <p className="mt-1.5 text-sm text-slate-400">
-            سعيدين بانضمامك لفريق صناع المحتوى في تكسورا
-          </p>
+          <p className="mt-1.5 text-sm text-slate-400">سعيدين بانضمامك لفريق صناع المحتوى في تكسورا</p>
 
           <div className="mt-6 bg-[#0C1118] border border-white/10 rounded-3xl p-5 text-right space-y-3.5">
             <div className="flex items-center justify-between">
@@ -454,10 +600,7 @@ export default function App() {
             <ArrowUpRight className="w-4 h-4" />
           </button>
 
-          <button
-            onClick={handleLogout}
-            className="mt-3 text-xs text-slate-500 hover:text-slate-300 transition"
-          >
+          <button onClick={handleLogout} className="mt-3 text-xs text-slate-500 hover:text-slate-300 transition">
             ليس حسابك؟ تسجيل الخروج وتبديل التوكن
           </button>
         </div>
@@ -466,13 +609,39 @@ export default function App() {
   }
 
   // =========================================================================
-  // 4) MAIN APP (الرئيسية + المحفظة مع شريط التنقل السفلي)
+  // 4) MAIN APP (الرئيسية + المحفظة النظيفة مع نافذة السحب + إشعارات فورية)
   // =========================================================================
-  const selectedMethodObj =
-    WITHDRAWAL_METHODS.find((m) => m.id === method) || WITHDRAWAL_METHODS[0];
+  const selectedMethodObj = WITHDRAWAL_METHODS.find((m) => m.id === method) || WITHDRAWAL_METHODS[0];
+
+  const toastStyles =
+    toast?.tone === 'success'
+      ? 'bg-emerald-950/95 border-emerald-400/45 text-emerald-100'
+      : toast?.tone === 'warning'
+      ? 'bg-amber-950/95 border-amber-400/45 text-amber-100'
+      : toast?.tone === 'error'
+      ? 'bg-red-950/95 border-red-400/45 text-red-100'
+      : 'bg-sky-950/95 border-sky-400/45 text-sky-100';
 
   return (
     <div className="min-h-screen bg-[#05070A] text-white flex flex-col pb-24">
+      {/* Live In-App Toast Notification Banner */}
+      {toast && (
+        <div className="fixed top-3 inset-x-4 z-50 max-w-md mx-auto animate-fade-in-up">
+          <div className={`border backdrop-blur-xl rounded-2xl p-3.5 shadow-2xl flex items-start gap-3 ${toastStyles}`}>
+            <div className="w-8 h-8 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+              <Bell className="w-4 h-4" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-extrabold">{toast.title}</div>
+              <div className="text-[11px] opacity-90 mt-0.5 leading-relaxed">{toast.body}</div>
+            </div>
+            <button onClick={() => setToast(null)} className="p-1 opacity-70 hover:opacity-100">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Top Bar */}
       <header className="sticky top-0 z-20 bg-[#05070A]/90 backdrop-blur-xl border-b border-white/5 px-4 py-3 safe-top">
         <div className="max-w-md mx-auto flex items-center justify-between">
@@ -483,8 +652,9 @@ export default function App() {
               className="w-9 h-9 rounded-xl border border-emerald-400/25 bg-[#0C1118] p-1 object-contain"
             />
             <div>
-              <div className="text-sm font-extrabold text-white leading-tight">
-                {creator?.full_name || 'تكسورا'}
+              <div className="text-sm font-extrabold text-white leading-tight flex items-center gap-1.5">
+                <span>{creator?.full_name || 'تكسورا'}</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title="تحديث مباشر" />
               </div>
               <div dir="ltr" className="text-[11px] text-slate-400 font-mono leading-tight text-right">
                 +{creator?.phone}
@@ -533,8 +703,7 @@ export default function App() {
 
             {/* 4 Core KPI Cards */}
             <div className="grid grid-cols-2 gap-3">
-              {/* Available Balance */}
-              <div className="bg-[#0C1118] border border-emerald-400/30 rounded-3xl p-4 relative overflow-hidden">
+              <div className="bg-[#0C1118] border border-emerald-400/30 rounded-3xl p-4">
                 <div className="w-9 h-9 rounded-2xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center mb-3">
                   <Wallet className="w-5 h-5" />
                 </div>
@@ -545,8 +714,7 @@ export default function App() {
                 <p className="text-[10px] text-emerald-300/70 mt-1">جاهز للسحب الآن</p>
               </div>
 
-              {/* Frozen Balance */}
-              <div className="bg-[#0C1118] border border-amber-400/25 rounded-3xl p-4 relative overflow-hidden">
+              <div className="bg-[#0C1118] border border-amber-400/25 rounded-3xl p-4">
                 <div className="w-9 h-9 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center mb-3">
                   <Lock className="w-5 h-5" />
                 </div>
@@ -557,27 +725,21 @@ export default function App() {
                 <p className="text-[10px] text-amber-200/70 mt-1">لحد ما البيعة تتم</p>
               </div>
 
-              {/* Visitors count */}
               <div className="bg-[#0C1118] border border-white/10 rounded-3xl p-4">
                 <div className="w-9 h-9 rounded-2xl bg-cyan-500/15 text-cyan-400 flex items-center justify-center mb-3">
                   <Users className="w-5 h-5" />
                 </div>
                 <p className="text-xs text-slate-400 font-semibold">دخلوا من الكود</p>
-                <p className="text-2xl font-extrabold text-white mt-1">
-                  {creator.visitors_count}
-                </p>
+                <p className="text-2xl font-extrabold text-white mt-1">{creator.visitors_count}</p>
                 <p className="text-[10px] text-slate-500 mt-1">إجمالي الزيارات</p>
               </div>
 
-              {/* Orders count */}
               <div className="bg-[#0C1118] border border-white/10 rounded-3xl p-4">
                 <div className="w-9 h-9 rounded-2xl bg-violet-500/15 text-violet-400 flex items-center justify-center mb-3">
                   <ShoppingBag className="w-5 h-5" />
                 </div>
                 <p className="text-xs text-slate-400 font-semibold">عملوا طلبات</p>
-                <p className="text-2xl font-extrabold text-white mt-1">
-                  {creator.orders_count}
-                </p>
+                <p className="text-2xl font-extrabold text-white mt-1">{creator.orders_count}</p>
                 <p className="text-[10px] text-slate-500 mt-1">عملاء طلبوا مشاريع</p>
               </div>
             </div>
@@ -609,9 +771,7 @@ export default function App() {
                           <div className="text-[11px] text-slate-500 mt-0.5">{formatDate(c.created_at)}</div>
                         </div>
                         <div className="text-left shrink-0">
-                          <div className="text-sm font-extrabold text-white">
-                            {formatEgp(c.amount)} ج.م
-                          </div>
+                          <div className="text-sm font-extrabold text-white">{formatEgp(c.amount)} ج.م</div>
                           <span
                             className={`inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
                               isReleased
@@ -634,31 +794,128 @@ export default function App() {
         )}
 
         {activeTab === 'wallet' && creator && (
-          <div className="space-y-4 animate-fade-in-up">
-            {/* Balance Hero Card */}
-            <div className="bg-gradient-to-bl from-emerald-500/20 via-[#0C1118] to-[#0C1118] border border-emerald-400/30 rounded-3xl p-5">
+          <div className="space-y-5 animate-fade-in-up">
+            {/* Clean Balance Hero Card + Withdraw Button */}
+            <div className="bg-gradient-to-bl from-emerald-500/20 via-[#0C1118] to-[#0C1118] border border-emerald-400/30 rounded-3xl p-6 text-center">
               <p className="text-xs text-emerald-200/90 font-semibold">الرصيد المتاح للسحب</p>
-              <div className="text-3xl font-extrabold text-white mt-1">
+              <div className="text-4xl font-extrabold text-white mt-2">
                 {formatEgp(creator.available_balance)}{' '}
-                <span className="text-base font-bold text-emerald-400">ج.م</span>
+                <span className="text-lg font-bold text-emerald-400">ج.م</span>
               </div>
-              <div className="mt-3 pt-3 border-t border-white/10 flex items-center justify-between text-xs">
-                <span className="text-slate-400">
-                  مجمد: <strong className="text-amber-300">{formatEgp(creator.frozen_balance)} ج.م</strong>
-                </span>
-                <span className="text-slate-400">
-                  تم سحبه: <strong className="text-slate-200">{formatEgp(creator.total_withdrawn)} ج.م</strong>
-                </span>
+
+              <div className="mt-4 pt-4 border-t border-white/10 grid grid-cols-2 gap-3 text-xs">
+                <div className="bg-white/[0.03] rounded-2xl py-2.5 px-3">
+                  <div className="text-slate-400">الرصيد المجمد</div>
+                  <div className="text-sm font-extrabold text-amber-300 mt-0.5">
+                    {formatEgp(creator.frozen_balance)} ج.م
+                  </div>
+                </div>
+                <div className="bg-white/[0.03] rounded-2xl py-2.5 px-3">
+                  <div className="text-slate-400">إجمالي المسحوب</div>
+                  <div className="text-sm font-extrabold text-slate-100 mt-0.5">
+                    {formatEgp(creator.total_withdrawn)} ج.م
+                  </div>
+                </div>
               </div>
+
+              <button
+                onClick={openWithdrawModal}
+                className="mt-5 w-full bg-gradient-to-l from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-[#04120d] font-extrabold rounded-2xl py-3.5 text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/25"
+              >
+                <ArrowUpRight className="w-5 h-5" />
+                <span>سحب الأرباح</span>
+              </button>
             </div>
 
-            {/* Withdraw Form */}
-            <form
-              onSubmit={handleWithdrawSubmit}
-              className="bg-[#0C1118] border border-white/10 rounded-3xl p-5 space-y-4"
-            >
-              <h2 className="text-base font-extrabold text-white">طلب سحب أرباح</h2>
+            {/* Withdrawals History */}
+            <section className="space-y-2.5">
+              <h2 className="text-sm font-extrabold text-white px-1">سجل طلبات السحب</h2>
+              {withdrawals.length === 0 ? (
+                <div className="bg-[#0C1118] border border-white/5 rounded-3xl p-8 text-center text-xs text-slate-500">
+                  لا توجد طلبات سحب سابقة.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {withdrawals.map((w) => {
+                    const statusBadge =
+                      w.status === 'paid'
+                        ? {
+                            label: 'تم التحويل',
+                            cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25',
+                            icon: <CheckCircle2 className="w-3 h-3" />,
+                          }
+                        : w.status === 'rejected'
+                        ? {
+                            label: 'مرفوض (مُسترد)',
+                            cls: 'bg-red-500/15 text-red-300 border-red-400/25',
+                            icon: <XCircle className="w-3 h-3" />,
+                          }
+                        : {
+                            label: 'قيد المراجعة',
+                            cls: 'bg-amber-500/15 text-amber-300 border-amber-400/25',
+                            icon: <Clock className="w-3 h-3" />,
+                          };
+                    return (
+                      <div
+                        key={w.id}
+                        className="bg-[#0C1118] border border-white/10 rounded-2xl p-4 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-white">
+                            {METHOD_LABEL[w.method] || w.method}
+                          </div>
+                          <div dir="ltr" className="text-xs font-mono text-slate-400 truncate text-right mt-0.5">
+                            {w.payout_number}
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {w.request_code} • {formatDate(w.created_at)}
+                          </div>
+                        </div>
+                        <div className="text-left shrink-0">
+                          <div className="text-sm font-extrabold text-white">{formatEgp(w.amount)} ج.م</div>
+                          <span
+                            className={`inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusBadge.cls}`}
+                          >
+                            {statusBadge.icon}
+                            <span>{statusBadge.label}</span>
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </main>
 
+      {/* Withdraw Bottom Sheet Modal */}
+      {withdrawModalOpen && creator && (
+        <div
+          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-end justify-center p-0 sm:p-4 sm:items-center"
+          onClick={() => setWithdrawModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-[#0C1118] border border-white/15 rounded-t-3xl sm:rounded-3xl p-5 safe-bottom shadow-2xl space-y-4 animate-fade-in-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-white">طلب سحب أرباح</h3>
+                <p className="text-[11px] text-emerald-400 font-semibold mt-0.5">
+                  المتاح للسحب: {formatEgp(creator.available_balance)} ج.م
+                </p>
+              </div>
+              <button
+                onClick={() => setWithdrawModalOpen(false)}
+                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleWithdrawSubmit} className="space-y-4">
               {/* Method Selector */}
               <div>
                 <p className="text-xs font-semibold text-slate-400 mb-2">اختر وسيلة السحب</p>
@@ -758,59 +1015,9 @@ export default function App() {
                 )}
               </button>
             </form>
-
-            {/* Withdrawals History */}
-            <section className="space-y-2.5">
-              <h2 className="text-sm font-extrabold text-white px-1">سجل طلبات السحب</h2>
-              {withdrawals.length === 0 ? (
-                <div className="bg-[#0C1118] border border-white/5 rounded-3xl p-6 text-center text-xs text-slate-500">
-                  لا توجد طلبات سحب سابقة.
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {withdrawals.map((w) => {
-                    const statusBadge =
-                      w.status === 'paid'
-                        ? { label: 'تم التحويل', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25', icon: <CheckCircle2 className="w-3 h-3" /> }
-                        : w.status === 'rejected'
-                        ? { label: 'مرفوض (مُسترد)', cls: 'bg-red-500/15 text-red-300 border-red-400/25', icon: <XCircle className="w-3 h-3" /> }
-                        : { label: 'قيد المراجعة', cls: 'bg-amber-500/15 text-amber-300 border-amber-400/25', icon: <Clock className="w-3 h-3" /> };
-                    return (
-                      <div
-                        key={w.id}
-                        className="bg-[#0C1118] border border-white/10 rounded-2xl p-4 flex items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-bold text-white">
-                            {METHOD_LABEL[w.method] || w.method}
-                          </div>
-                          <div dir="ltr" className="text-xs font-mono text-slate-400 truncate text-right mt-0.5">
-                            {w.payout_number}
-                          </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            {w.request_code} • {formatDate(w.created_at)}
-                          </div>
-                        </div>
-                        <div className="text-left shrink-0">
-                          <div className="text-sm font-extrabold text-white">
-                            {formatEgp(w.amount)} ج.م
-                          </div>
-                          <span
-                            className={`inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusBadge.cls}`}
-                          >
-                            {statusBadge.icon}
-                            <span>{statusBadge.label}</span>
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
           </div>
-        )}
-      </main>
+        </div>
+      )}
 
       {/* Bottom Navigation Bar (قسمين فقط: الرئيسية و المحفظة) */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-[#0A0F16]/95 backdrop-blur-xl border-t border-white/10 safe-bottom">
@@ -818,9 +1025,7 @@ export default function App() {
           <button
             onClick={() => setActiveTab('home')}
             className={`flex flex-col items-center justify-center py-2 rounded-2xl transition ${
-              activeTab === 'home'
-                ? 'bg-emerald-500/15 text-emerald-400'
-                : 'text-slate-400 hover:text-white'
+              activeTab === 'home' ? 'bg-emerald-500/15 text-emerald-400' : 'text-slate-400 hover:text-white'
             }`}
           >
             <Home className="w-5 h-5" />
@@ -830,9 +1035,7 @@ export default function App() {
           <button
             onClick={() => setActiveTab('wallet')}
             className={`flex flex-col items-center justify-center py-2 rounded-2xl transition ${
-              activeTab === 'wallet'
-                ? 'bg-emerald-500/15 text-emerald-400'
-                : 'text-slate-400 hover:text-white'
+              activeTab === 'wallet' ? 'bg-emerald-500/15 text-emerald-400' : 'text-slate-400 hover:text-white'
             }`}
           >
             <Wallet className="w-5 h-5" />
