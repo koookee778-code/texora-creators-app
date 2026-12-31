@@ -8,6 +8,9 @@ on:
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -17,14 +20,11 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Setup Java 21 (Temurin)
+      - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+          java-version: '17'
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
@@ -39,13 +39,15 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply Texora launcher icons & network permissions
+      - name: Apply Texora launcher icons & Arabic app name
         run: |
           mkdir -p resources
           cp public/texora-logo.png resources/icon.png
           cp public/texora-logo.png resources/splash.png
           npx @capacitor/assets generate --android --iconBackgroundColor "#05070A" --splashBackgroundColor "#05070A" || true
           sed -i 's/android:label="[^"]*"/android:label="تكسورا"/' android/app/src/main/AndroidManifest.xml || true
+          sed -i 's/<string name="app_name">[^<]*<\/string>/<string name="app_name">تكسورا<\/string>/' android/app/src/main/res/values/strings.xml || true
+          sed -i 's/<string name="title_activity_main">[^<]*<\/string>/<string name="title_activity_main">تكسورا<\/string>/' android/app/src/main/res/values/strings.xml || true
 
       - name: Build Debug APK
         working-directory: android
