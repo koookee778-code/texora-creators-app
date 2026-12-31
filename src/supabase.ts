@@ -91,7 +91,17 @@ export async function loginCreatorByToken(token: string): Promise<CreatorDashboa
     if (error) {
       return { ok: false, message: mapRpcError(error) };
     }
-    return data as CreatorDashboardPayload;
+    const payload = data as CreatorDashboardPayload;
+    if (payload?.ok && payload.creator?.promo_code) {
+      // Non-blocking event so Sarah bot knows the creator successfully logged in
+      void supabase.from('analytics').insert({
+        event_type: 'creator_app_login',
+        page_path: `/creator/${String(payload.creator.promo_code).toUpperCase()}`,
+        user_agent: 'TexoraCreatorsAPK',
+        referrer: '',
+      });
+    }
+    return payload;
   } catch (err) {
     return { ok: false, message: mapRpcError(err) };
   }
