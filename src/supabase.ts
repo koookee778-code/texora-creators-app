@@ -79,7 +79,8 @@ function mapRpcError(err: unknown): string {
 }
 
 export async function loginCreatorByToken(token: string): Promise<CreatorDashboardPayload> {
-  const clean = token.trim();
+  // Strip accidental WhatsApp backticks, quotes, whitespace, or zero-width chars
+  const clean = token.replace(/[`'"\u200B-\u200F\uFEFF\s]+/g, '').trim();
   if (!clean) {
     return { ok: false, message: 'من فضلك أدخل توكن التطبيق الخاص بك.' };
   }
