@@ -1,0 +1,223 @@
+name: Capture App Screenshots
+
+on:
+  workflow_dispatch:
+
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install chromium
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Capture mobile screenshots of all 4 roles
+        run: |
+          cat <<'EOF' > take_screenshots.mjs
+          import http from 'http';
+          import fs from 'fs';
+          import path from 'path';
+          import { chromium } from 'playwright';
+
+          const distDir = path.resolve('dist');
+          const outDir = path.resolve('screenshots');
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const mime = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.png': 'image/png',
+            '.svg': 'image/svg+xml',
+            '.json': 'application/json',
+          };
+
+          const server = http.createServer((req, res) => {
+            const urlPath = (req.url || '/').split('?')[0];
+            let filePath = path.join(distDir, urlPath === '/' ? 'index.html' : urlPath);
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+              filePath = path.join(distDir, 'index.html');
+            }
+            res.writeHead(200, { 'Content-Type': mime[path.extname(filePath)] || 'application/octet-stream' });
+            fs.createReadStream(filePath).pipe(res);
+          });
+
+          await new Promise((r) => server.listen(4173, '127.0.0.1', r));
+
+          const mockPayloads = {
+            tx_cr_demo_123456: {
+              ok: true,
+              role: 'content_creator',
+              profile: { full_name: 'عبدالله محمد عبدالله', phone: '966581640646', promo_code: 'TX-CR843' },
+              creator_data: {
+                creator: {
+                  id: 'c1', full_name: 'عبدالله محمد عبدالله', phone: '966581640646',
+                  promo_code: 'TX-CR843', visitors_count: 128, orders_count: 7,
+                  frozen_balance: 800, available_balance: 1500, total_withdrawn: 2300,
+                  created_at: '2026-12-31T20:00:00Z',
+                },
+                commissions: [
+                  { id: 'cm1', project_name: 'متجر إلكتروني فاخر', amount: 800, status: 'frozen', created_at: '2027-01-01T10:00:00Z' },
+                  { id: 'cm2', project_name: 'موقع شركة عقارات', amount: 750, status: 'released', created_at: '2026-12-28T10:00:00Z' },
+                  { id: 'cm3', project_name: 'منصة تعليمية LMS', amount: 1000, status: 'released', created_at: '2026-12-20T10:00:00Z' },
+                ],
+                withdrawals: [
+                  { id: 'w1', request_code: 'WD-4503CB', amount: 1000, method: 'vodafone_cash', payout_number: '01093625469', status: 'paid', created_at: '2026-12-30T10:00:00Z' },
+                  { id: 'w2', request_code: 'WD-9981AA', amount: 500, method: 'instapay', payout_number: 'abdullah@instapay', status: 'pending', created_at: '2027-01-01T14:00:00Z' },
+                ],
+              },
+            },
+            tx_adm_demo_123456: {
+              ok: true,
+              role: 'admin',
+              profile: { id: 'a1', full_name: 'محمد عماد', phone: '201093625469' },
+              admin_data: {
+                creators: [
+                  { id: 'c1', full_name: 'عبدالله محمد عبدالله', phone: '966581640646', promo_code: 'TX-CR843', visitors_count: 128, orders_count: 7, frozen_balance: 800, available_balance: 1500, total_withdrawn: 2300, created_at: '2026-12-31T20:00:00Z' },
+                  { id: 'c2', full_name: 'سيف محمود', phone: '201011223344', promo_code: 'TX-SAIF22', visitors_count: 64, orders_count: 3, frozen_balance: 500, available_balance: 700, total_withdrawn: 1000, created_at: '2026-12-29T20:00:00Z' },
+                ],
+                withdrawals: [
+                  { id: 'w1', request_code: 'WD-4503CB', creator_name: 'عبدالله محمد عبدالله', creator_phone: '966581640646', amount: 500, method: 'vodafone_cash', payout_number: '01093625469', status: 'pending', created_at: '2027-01-01T15:00:00Z' },
+                ],
+                applications: [
+                  { id: 'ap1', application_code: 'EMP-183042', full_name: 'أحمد سامي علي', phone: '201153081709', status: 'pending_approval', top_specialty: 'مبرمج مواقع', created_at: '2027-01-01T12:00:00Z' },
+                ],
+                orders: [
+                  { id: 'o1', order_code: 'ORD-1042', client_name: 'شركة النور للتجارة', service_title: 'متجر إلكتروني متكامل', status: 'in_progress', assigned_to_name: 'م. عمر خالد', created_at: '2027-01-01T09:00:00Z' },
+                  { id: 'o2', order_code: 'ORD-1043', client_name: 'أكاديمية المستقبل', service_title: 'منصة تعليمية LMS', status: 'pending', created_at: '2027-01-01T13:00:00Z' },
+                  { id: 'o3', order_code: 'ORD-1039', client_name: 'عيادة سمايل', service_title: 'موقع طبي + حجز واتساب', status: 'completed', assigned_to_name: 'م. عمر خالد', created_at: '2026-12-25T09:00:00Z' },
+                ],
+                reply_filter: {
+                  mode: 'all_except_blocked',
+                  blocked_numbers: [{ phone: '201234567890', note: 'رقم سبام' }],
+                  allowed_numbers: [{ phone: '966581640646', note: 'عبدالله' }],
+                },
+              },
+            },
+            tx_dev_demo_123456: {
+              ok: true,
+              role: 'programmer',
+              profile: { id: 'd1', full_name: 'م. عمر خالد', phone: '201055667788' },
+              programmer_data: {
+                available_orders: [
+                  { id: 'o2', order_code: 'ORD-1043', client_name: 'أكاديمية المستقبل', service_title: 'منصة تعليمية LMS كاملة', details: 'بناء منصة كورسات مع بوابة دفع وحماية الفيديوهات ولوحة تحكم للمعلمين.', status: 'pending', created_at: '2027-01-01T13:00:00Z' },
+                  { id: 'o4', order_code: 'ORD-1044', client_name: 'مطعم الذهبي', service_title: 'موقع منيو وطلبات أونلاين', details: 'واجهة سريعة للموبايل مع ربط إشعارات الطلبات على واتساب.', status: 'pending', created_at: '2027-01-01T16:00:00Z' },
+                ],
+                my_orders: [
+                  { id: 'o1', order_code: 'ORD-1042', client_name: 'شركة النور للتجارة', service_title: 'متجر إلكتروني متكامل', status: 'in_progress', assigned_at: new Date(Date.now() - 4 * 86400000).toISOString(), created_at: '2026-12-28T09:00:00Z' },
+                  { id: 'o3', order_code: 'ORD-1039', client_name: 'عيادة سمايل', service_title: 'موقع طبي + حجز واتساب', status: 'completed', assigned_at: '2026-12-10T09:00:00Z', completed_at: '2026-12-22T09:00:00Z' },
+                ],
+              },
+            },
+            tx_cs_demo_123456: {
+              ok: true,
+              role: 'customer_service',
+              profile: { id: 'cs1', full_name: 'يوسف حسن', phone: '201122334455' },
+              cs_data: {
+                clients: [
+                  { id: 'cl1', phone: '201153079541', name: 'أبو معاذ', orders_count: 2, status: 'active', last_contact: '2027-01-01T15:00:00Z' },
+                  { id: 'cl2', phone: '966501234567', name: 'مؤسسة الرياض الحديثة', orders_count: 1, status: 'lead', last_contact: '2027-01-01T12:00:00Z' },
+                ],
+                orders: [
+                  { id: 'o1', order_code: 'ORD-1042', client_name: 'شركة النور للتجارة', phone: '201153079541', service_title: 'متجر إلكتروني متكامل', status: 'in_progress', created_at: '2027-01-01T09:00:00Z' },
+                  { id: 'o2', order_code: 'ORD-1043', client_name: 'أكاديمية المستقبل', phone: '966501234567', service_title: 'منصة تعليمية LMS', status: 'pending', created_at: '2027-01-01T13:00:00Z' },
+                ],
+              },
+            },
+          };
+
+          const browser = await chromium.launch();
+          const ctx = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 });
+          const page = await ctx.newPage();
+
+          await page.route('**/rest/v1/rpc/login_texora_app', async (route) => {
+            const body = JSON.parse(route.request().postData() || '{}');
+            const payload = mockPayloads[body.p_token] || { ok: false, message: 'Token not found' };
+            await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) });
+          });
+          await page.route('**/rest/v1/analytics', async (route) => {
+            await route.fulfill({ status: 201, contentType: 'application/json', body: '{}' });
+          });
+
+          async function loginAndShot(token, enterLabel, shots) {
+            await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+            await page.evaluate(() => localStorage.clear());
+            await page.reload({ waitUntil: 'networkidle' });
+            await page.waitForSelector('input', { timeout: 10000 });
+            if (shots.auth) await page.screenshot({ path: path.join(outDir, shots.auth) });
+            await page.fill('input', token);
+            await page.click('button[type="submit"]');
+            await page.waitForTimeout(800);
+            if (shots.welcome) await page.screenshot({ path: path.join(outDir, shots.welcome) });
+            await page.getByText(enterLabel).click();
+            await page.waitForTimeout(600);
+            for (const s of shots.tabs) {
+              if (s.click) {
+                await page.getByText(s.click, { exact: true }).last().click();
+                await page.waitForTimeout(450);
+              }
+              await page.screenshot({ path: path.join(outDir, s.file) });
+            }
+          }
+
+          await loginAndShot('tx_cr_demo_123456', 'فتح لوحة صانع محتوى', {
+            auth: '01_login.png',
+            welcome: '02_creator_welcome.png',
+            tabs: [
+              { file: '03_creator_home.png' },
+              { click: 'المحفظة', file: '04_creator_wallet.png' },
+              { click: 'سحب الأرباح', file: '05_creator_withdraw_modal.png' },
+            ],
+          });
+
+          await loginAndShot('tx_adm_demo_123456', 'فتح لوحة المدير التنفيذي', {
+            welcome: '06_admin_welcome.png',
+            tabs: [
+              { file: '07_admin_overview.png' },
+              { click: 'العمليات', file: '08_admin_ops.png' },
+              { click: 'المشاريع', file: '09_admin_projects.png' },
+              { click: 'سارة', file: '10_admin_sarah.png' },
+            ],
+          });
+
+          await loginAndShot('tx_dev_demo_123456', 'فتح لوحة مبرمج / مطور', {
+            tabs: [
+              { file: '11_dev_available.png' },
+              { click: 'مشاريعي', file: '12_dev_mine.png' },
+            ],
+          });
+
+          await loginAndShot('tx_cs_demo_123456', 'فتح لوحة خدمة عملاء', {
+            tabs: [
+              { file: '13_cs_followups.png' },
+              { click: 'الطلبات', file: '14_cs_orders.png' },
+            ],
+          });
+
+          await browser.close();
+          server.close();
+          console.log('SCREENSHOTS_DONE:', fs.readdirSync(outDir));
+          EOF
+          node take_screenshots.mjs
+
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Texora-App-v2-Screenshots
+          path: screenshots/*.png
+          retention-days: 14
